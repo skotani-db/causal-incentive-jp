@@ -1,0 +1,535 @@
+# Databricks notebook source
+# 全ノートブック共通のインポート
+
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import pandas as pd
+import mlflow
+import functools
+import econml
+import dowhy
+import sklearn
+from scipy.special import expit, logit
+
+from warnings import filterwarnings
+filterwarnings("ignore", "iteritems is deprecated")
+
+%matplotlib inline
+%config InlineBackend.figure_format = "retina"
+
+mlflow.set_registry_uri("databricks-uc")
+
+# COMMAND ----------
+
+# カタログが存在しない場合は作成する
+catalog = "causal_solacc"
+create_catalog_query = f"CREATE CATALOG IF NOT EXISTS {catalog}"
+use_catalog_query = f"USE CATALOG {catalog}"
+
+# ユーザー名でデータベースが存在しない場合は作成する
+email = spark.sql('select current_user() as user').collect()[0]['user']
+db = email.split('@')[0].replace('.', '_')
+create_db_query = f"CREATE SCHEMA IF NOT EXISTS {catalog}.{db}"
+
+_ = spark.sql(create_catalog_query)
+_ = spark.sql(use_catalog_query)
+_ = spark.sql(create_db_query)
+
+# COMMAND ----------
+
+# 因果グラフの操作とシリアライズのためのユーティリティメソッド
+import pydot
+from causallearn.graph.Edge import Edge
+from causallearn.graph.Edges import Edges
+from causallearn.graph.Endpoint import Endpoint
+from causallearn.graph.Graph import Graph
+from causallearn.graph.Node import Node
+from causallearn.graph.NodeType import NodeType
+from causallearn.graph.GraphNode import GraphNode
+from causallearn.utils.PCUtils.BackgroundKnowledge import BackgroundKnowledge
+
+
+def add_background_knowledge(edges):
+    """指定された因果関係に基づいて事前エッジを追加する。"""
+    bk = BackgroundKnowledge()
+    for edge in edges:
+        node1 = GraphNode(edge['from'])
+        node2 = GraphNode(edge['to'])
+        bk.add_required_by_node(node1, node2)
+    return bk
+
+
+def add_directions(causal_graph, directions):
+    """指定された因果グラフに有向エッジを追加する。"""
+    for direction in directions:
+        causal_graph.G.add_directed_edge(
+            node1=causal_graph.G.get_node(direction["from"]),
+            node2=causal_graph.G.get_node(direction["to"]),
+        )
+
+
+def invert_directions(causal_graph, directions):
+    """指定された因果グラフ上の既存の方向を反転する。"""
+    for direction in directions:
+        causal_graph.G.remove_connecting_edge(
+            node1=causal_graph.G.get_node(direction["from"]),
+            node2=causal_graph.G.get_node(direction["to"]),
+        )
+        causal_graph.G.add_directed_edge(
+            node1=causal_graph.G.get_node(direction["to"]),
+            node2=causal_graph.G.get_node(direction["from"]),
+        )
+
+
+def add_relations_influencing_incentives(
+    causal_graph, incentives, account_basic_characteristics
+):
+    """指定された因果グラフ内で、各特性から各インセンティブへのエッジを追加する。"""
+    for incentive in incentives:
+        for characteristic in account_basic_characteristics:
+            causal_graph.G.add_directed_edge(
+                node1=causal_graph.G.get_node(characteristic),
+                node2=causal_graph.G.get_node(incentive),
+            )
+
+
+def to_pydot(G, labels, dpi=200):
+    """指定された因果グラフGを文字列にシリアライズする。
+
+    MLflowへのロギングやコマンド・ノートブック間での受け渡しに便利です。
+    """
+    nodes = G.get_nodes()
+    if labels is not None:
+        assert len(labels) == len(nodes)
+
+    pydot_g = pydot.Dot("", graph_type="digraph", fontsize=18)
+    pydot_g.obj_dict["attributes"]["dpi"] = dpi
+    nodes = G.get_nodes()
+    for i, node in enumerate(nodes):
+        node_name = labels[i] if labels is not None else node.get_name()
+        pydot_g.add_node(pydot.Node(labels[i], label=node.get_name()))
+        pydot_g.add_node(pydot.Node(labels[i], label=node_name))
+
+    def get_g_arrow_type(endpoint):
+        if endpoint == Endpoint.TAIL:
+            return "none"
+        elif endpoint == Endpoint.ARROW:
+            return "normal"
+        elif endpoint == Endpoint.CIRCLE:
+            return "odot"
+        else:
+            raise NotImplementedError()
+
+    edges = G.get_graph_edges()
+
+    for edge in edges:
+        node1 = edge.get_node1()
+        node2 = edge.get_node2()
+        node1_id = nodes.index(node1)
+        node2_id = nodes.index(node2)
+        dot_edge = pydot.Edge(
+            labels[node1_id],
+            labels[node2_id],
+            dir="both",
+            arrowtail=get_g_arrow_type(edge.get_endpoint1()),
+            arrowhead=get_g_arrow_type(edge.get_endpoint2()),
+        )
+
+        pydot_g.add_edge(dot_edge)
+
+    return pydot_g.to_string().replace("\n", " ")
+
+# COMMAND ----------
+
+# Double Machine Learning (DML) のモデル設定に関するユーティリティメソッド
+
+# 非推奨警告を無視する
+from numba.core.errors import NumbaDeprecationWarning, NumbaPendingDeprecationWarning
+import warnings
+
+warnings.simplefilter("ignore", category=NumbaDeprecationWarning)
+warnings.simplefilter("ignore", category=NumbaPendingDeprecationWarning)
+
+# 汎用MLインポート
+from sklearn.pipeline import make_pipeline, Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression, Lasso
+
+# EconMLインポート
+from econml.dml import LinearDML
+from econml.cate_interpreter import SingleTreePolicyInterpreter
+
+
+def setup_treatment_and_out_models():
+    """DML用の処置モデル(t)と結果モデル(y)をセットアップする。"""
+
+    # 非バイナリ変数に対して標準化スケーリングを行うトランスフォーマー
+    ct = ColumnTransformer(
+        [
+            (
+                "num_transformer",
+                StandardScaler(),
+                lambda df: pd.DataFrame(df)
+                .apply(pd.Series.nunique)
+                .loc[lambda df: df > 2]
+                .index.tolist(),
+            )
+        ],
+        remainder="passthrough",
+    )
+
+    model_t = make_pipeline(
+        ct, LogisticRegression(C=1300, max_iter=1000)
+    )  # 処置を予測するモデル
+    model_y = make_pipeline(ct, Lasso(alpha=20))  # 結果を予測するモデル
+    return model_t, model_y
+
+# COMMAND ----------
+
+# MLflow実験追跡とモデル登録のためのユーティリティメソッドとクラス
+
+
+from pip._vendor import pkg_resources
+from mlflow.models.signature import ModelSignature
+from mlflow.types import DataType, Schema, TensorSpec, ColSpec
+
+
+def get_version(package):
+    """MLflowメタデータロギング用に指定パッケージのバージョンを取得する。"""
+    package = package.lower()
+    return next(
+        (
+            p.version
+            for p in pkg_resources.working_set
+            if p.project_name.lower() == package
+        ),
+        "No match",
+    )
+
+
+class ModelWrapper(mlflow.pyfunc.PythonModel):
+    """因果モデルをロギングするためのカスタムラッパー。"""
+
+    def __init__(self, model, estimand, estimate):
+        self._model = model
+        self._estimand = estimand
+        self._estimate = estimate
+
+    def get_model(self):
+        return self._model
+
+    def get_estimand(self):
+        return self._estimand
+
+    def get_estimate(self):
+        return self._estimate
+
+    def predict(self, context, model_input):
+        return self._estimate._estimator_object.const_marginal_effect(model_input)
+
+
+def get_model_env():
+    """モデルのロギングに必要な重要ライブラリを収集する。"""
+    model_env = mlflow.pyfunc.get_default_conda_env()
+    model_env["dependencies"][-1]["pip"] += [
+        f"dowhy=={dowhy.__version__}",
+        f"econml=={econml.__version__}",
+        f"sklearn=={sklearn.__version__}",
+    ]
+    return model_env
+
+
+def register_dowhy_model(model_name, model, estimand, estimate):
+    """DoWhyモデルをMLflowに登録する。"""
+    # モデルシグネチャ用のダミー入出力スキーマを定義する
+    input_schema = Schema([ColSpec("double")])
+    output_schema = Schema([ColSpec("double")])
+    signature = ModelSignature(inputs=input_schema, outputs=output_schema)
+    with mlflow.start_run(run_name=f"{model_name} run") as run:
+        model_info = mlflow.pyfunc.log_model(
+            artifact_path="model",
+            python_model=ModelWrapper(
+                model=model,
+                estimand=estimand,
+                estimate=estimate,
+            ),
+            registered_model_name=model_name,
+            signature=signature,
+            conda_env=get_model_env(),
+        )
+    return model_info
+
+
+# 登録済みモデルの最新バージョンを取得する関数
+def get_latest_model_version(client, model_name):
+    latest_version = 1  # 最新バージョンを1で初期化
+    # 指定した登録済みモデル名の全バージョンを反復処理
+    for mv in client.search_model_versions(f"name='{model_name}'"):
+        version_int = int(mv.version)  # バージョン文字列を整数に変換
+        # より高いバージョンが見つかった場合は最新バージョンを更新
+        if version_int > latest_version:
+            latest_version = version_int
+    return latest_version  # 最新バージョン番号を返す
+
+
+def get_registered_wrapped_model(model_name):
+    client = mlflow.MlflowClient()
+    latest_model_version = get_latest_model_version(client, model_name)
+    wrapped_model = mlflow.pyfunc.load_model(
+        f"models:/{model_name}/{latest_model_version}"
+    )
+    return wrapped_model.unwrap_python_model()
+
+
+def get_registered_wrapped_model_estimator(model_name):
+    wrapped_model = get_registered_wrapped_model(model_name=model_name)
+    return wrapped_model.get_estimate()._estimator_object
+
+
+def load_graph_from_latest_mlflow_run(experiment_name):
+    """最新のMLflow因果探索ランから因果グラフを読み込む。"""
+
+    # 因果探索の前のノートブックからすべてのランを検索する
+    client = mlflow.MlflowClient()
+    experiment = mlflow.get_experiment_by_name(experiment_name)
+    discovery_runs = client.search_runs(
+        experiment_ids=[experiment.experiment_id], 
+        filter_string="attributes.run_name='causal_discovery'",
+        order_by=["start_time DESC"],
+        max_results=1)
+
+    # 少なくとも1つのランが利用可能であることを確認する
+    assert len(discovery_runs) == 1, "01_causal_discoveryノートブックを少なくとも1回実行してください"
+
+    # search_runs呼び出しに基づいて最新のランを取得する
+    latest_discovery_run = discovery_runs[0]
+    latest_discovery_run.info.artifact_uri
+
+    # ランからグラフのアーティファクトを読み込む
+    graph = mlflow.artifacts.load_text(latest_discovery_run.info.artifact_uri + "/graph/graph.txt")
+
+    return graph
+
+
+# COMMAND ----------
+
+# 各種ポリシーとその効果に関するレポートのためのユーティリティメソッド
+
+
+def compare_policies_effects(final_df):
+    """各種ポリシーオプションとその効果を比較する。"""
+    average_effect_recommended_incentive_df = pd.DataFrame(
+        final_df[
+            [
+                "tech support net effect",
+                "discount net effect",
+                "tech support and discount net effect",
+                "no incentive net effect",
+                "recommended incentive net effect",
+                "no policy"
+            ]
+        ].mean()
+    ).T
+
+    average_effect_recommended_incentive_df.columns = [
+        "テクニカルサポートのみを常に提供",
+        "割引のみを常に提供",
+        "テクニカルサポートと割引を常に提供",
+        "インセンティブを提供しない",
+        "推奨インセンティブを提供",
+        "ポリシーなし"
+    ]
+    average_effect_recommended_incentive_df = average_effect_recommended_incentive_df.T
+    average_effect_recommended_incentive_df.columns = [
+        "アカウントあたりの平均限界利益"
+    ]
+    return average_effect_recommended_incentive_df
+
+
+def compare_estimations_vs_ground_truth(original_df, estimates_df):
+    """推定値とグランドトゥルースを比較する。"""
+
+    ground_truth_df = pd.DataFrame(
+        original_df[
+            [
+                "Direct Treatment Effect: Tech Support",
+                "Total Treatment Effect: Tech Support",
+                "Total Treatment Effect: Discount",
+                "Total Treatment Effect: New Engagement Strategy",
+            ]
+        ].mean()
+    ).T
+
+    comparison_df = pd.concat([ground_truth_df, estimates_df], axis=1)
+
+    return comparison_df[
+        functools.reduce(
+            lambda acc, x: acc + [x[0], x[1]],
+            [
+                [ground_truth, estimate]
+                for ground_truth, estimate in zip(
+                    ground_truth_df.columns, estimates_df.columns
+                )
+            ],
+        )
+    ]
+
+
+def assign_treatment_label(x):
+    """Tech SupportとDiscountの列に基づいて処置タイプを割り当てる。"""
+    if x["Tech Support"] == 1 and x["Discount"] == 1:
+        return "tech support and discount"
+    elif x["Tech Support"] == 1 and x["Discount"] == 0:
+        return "tech support"
+    elif x["Tech Support"] == 0 and x["Discount"] == 1:
+        return "discount"
+    elif x["Tech Support"] == 0 and x["Discount"] == 0:
+        return "no incentive"
+      
+
+def plot_policy(df, treatment):
+    """各顧客のポリシーをプロットする関数。"""
+    all_treatments = np.array(['no incentive', 'tech support', 'discount', 'tech support and discount'])
+    ax1 = sns.scatterplot(
+        x=df["Size"],
+        y=df["PC Count"],
+        hue=treatment,
+        hue_order=all_treatments,
+        palette="Dark2",
+        s=40,
+    )
+    plt.legend(title="投資ポリシー")
+    plt.setp(
+        ax1,
+        xlabel="Size",
+        ylabel="PC Count",
+        title="顧客別投資ポリシー",
+    )
+    plt.show()
+
+# COMMAND ----------
+
+def generate_data():
+    np.random.seed(1)
+    n = 10000
+
+    global_flag = np.random.binomial(1, 0.2, n)
+    major_flag = np.random.binomial(1, 0.2, n)
+    smc_flag = np.random.binomial(1, 0.5, n)
+    commercial_flag = np.random.binomial(1, 0.7, n)
+
+    size = np.random.exponential(100000, n) + np.random.uniform(5000, 15000, n)
+    it_spend = np.exp(np.log(size) - 1.4 + np.random.uniform(size=n))
+
+    pc_count = np.random.exponential(50, n) + np.random.uniform(5, 10, n)
+    employee_count = np.exp(np.log(pc_count) * 0.9 + 0.4 + np.random.uniform(size=n))
+
+    size = size.astype(int)
+    it_spend = it_spend.astype(int)
+    pc_count = pc_count.astype(int)
+    employee_count = employee_count.astype(int)
+
+    input_X = pd.DataFrame({
+        'Global Flag': global_flag,
+        'Major Flag': major_flag,
+        'SMC Flag': smc_flag,
+        'Commercial Flag': commercial_flag,
+        'IT Spend': it_spend,
+        'Employee Count': employee_count,
+        'PC Count': pc_count,
+        'Size': size
+    })
+
+    W_cols = ['Major Flag', 'SMC Flag', 'Commercial Flag', 'IT Spend', 'Employee Count', 'PC Count']
+
+    def generate_treatment(coefs, const, noise_scale):
+        noise = np.random.normal(scale=noise_scale, size=n)
+        z = input_X[W_cols] @ coefs + const + noise
+        prob = expit(z)
+        return np.random.binomial(1, prob, n)
+
+    tech_support = generate_treatment(np.array([0, 0, 0, 1e-5, 0, 0]), -0.465, 2.0)
+    discount = generate_treatment(np.array([0.2, 0, 0, 5e-6, 0, 0]), -0.27, 1.5)
+    t3 = generate_treatment(np.array([0.5, 0.1, -0.2, 0, 0.005, -0.005]), -0.12, 1.0)
+
+    z_m = tech_support * 2 - 1 + np.random.normal(size=n)
+    m = np.random.binomial(1, expit(z_m), n)
+
+    X_cols = ['Global Flag', 'Size']
+    te_tech_support = input_X[X_cols] @ np.array([500, 0.02]) + 5000
+    te_discount = input_X[X_cols] @ np.array([-1000, 0.05]) + 0
+    te_t3 = input_X[X_cols] @ np.array([0, 0]) + 0
+
+    y_te = te_tech_support * tech_support + te_discount * discount + te_t3 * t3
+
+    g_coefs = np.array([2000, 0, 5000, 0.25, 0.0001, 0.0001])
+    g_const = 5000
+    g_y = input_X[W_cols] @ g_coefs + g_const
+
+    y_noise = np.random.normal(scale=1000, size=n)
+    mediator_effect = 2000 * m
+
+    y = y_te + g_y + y_noise + mediator_effect
+
+    z_c = 0.03 * y + 1000 * t3 - 1400
+    c = np.random.binomial(1, expit(z_c), n)
+
+    input_df = pd.concat([
+        input_X,
+        pd.DataFrame({
+            'Tech Support': tech_support,
+            'Discount': discount,
+            'New Engagement Strategy': t3,
+            'New Product Adoption': m,
+            'Planning Summit': c,
+            'Revenue': y.round(2),
+            'Direct Treatment Effect: Tech Support': te_tech_support,
+            'Total Treatment Effect: Tech Support': np.round(te_tech_support + (expit(1) - expit(-1)) * 2000, 2),
+            'Direct Treatment Effect: Discount': te_discount,
+            'Total Treatment Effect: Discount': te_discount,
+            'Direct Treatment Effect: New Engagement Strategy': te_t3,
+            'Total Treatment Effect: New Engagement Strategy': te_t3,
+        })
+    ], axis=1)
+
+    return input_df
+
+# COMMAND ----------
+
+# 全ノートブック共通の設定とデータ読み込み
+
+# ジョブから実行する場合、実験をワークスペースオブジェクトとして作成する必要がある
+username = dbutils.notebook.entry_point.getDbutils().notebook().getContext().userName().get()
+experiment_name = "/Users/{}/incentive-effects-estimation".format(username)
+mlflow.set_experiment(experiment_name)
+
+# 全体で使用する合成データセットを生成する
+# 比較的小さく、教育目的のデータのため、実際の運用で行うようなDeltaテーブルは作成しない
+ground_truth_df = generate_data()
+input_df = ground_truth_df.iloc[:, 0:14]
+
+# 入力データフレームを操作するための追加メタデータ
+treatment_cols = ["Tech Support", "Discount", "New Engagement Strategy"]
+characteristic_cols = [
+    "Global Flag", "Major Flag", "SMC Flag", "Commercial Flag", 
+    "Planning Summit", "New Product Adoption",
+    "IT Spend", "Employee Count", "PC Count", "Size"]
+categorical_cols = [
+    "Tech Support", "Discount", "New Engagement Strategy",
+    "Global Flag", "Major Flag", "SMC Flag", "Commercial Flag", 
+    "Planning Summit", "New Product Adoption"]
+numerical_cols = ["IT Spend", "Employee Count", "PC Count", "Size"]
+target_col = "Revenue"
+
+# 通常の探索的分析に使用する型マップ
+normal_type_map = {k: v for (k, v) in 
+    [(c, "category") for c in categorical_cols] +
+    [(c, "double") for c in numerical_cols + [target_col]]}
+
+# Databricksプロファイラーでのプロファイリングに使用する型マップ
+# (カテゴリ変数をbooleanにするとプロファイラーがバイナリ変数をカテゴリとして扱いやすくなる)
+summarize_type_map = {k: v for (k, v) in 
+    [(c, "boolean") for c in categorical_cols] +
+    [(c, "double") for c in numerical_cols + [target_col]]}
